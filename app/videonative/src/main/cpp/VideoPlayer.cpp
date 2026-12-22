@@ -43,7 +43,7 @@ void VideoPlayer::processQueue()
 {
     ::FILE*           fout = fdopen(dvr_fd, "wb");
     MP4E_mux_t*       mux  = MP4E_open(0 /*sequential_mode*/, dvr_mp4_fragmentation, fout, write_callback);
-    mp4_h26x_writer_t mp4wr;
+    mp4_h26x_writer_t mp4wr{};
     float             framerate = 0;
     if (mux == nullptr)
     {
@@ -96,6 +96,7 @@ void VideoPlayer::processQueue()
         }
     }
 
+    if (framerate != 0) mp4_h26x_write_flush(&mp4wr);  // last (HEVC) picture still being collected
     MP4E_close(mux);
     mp4_h26x_write_close(&mp4wr);
     if (fout)
