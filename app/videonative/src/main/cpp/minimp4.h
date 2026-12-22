@@ -341,11 +341,18 @@ typedef unsigned int boxsize_t;
 #endif
         MP4E_mux_t* mux;
         int         mux_track_id, is_hevc, need_vps, need_sps, need_pps, need_idr;
+        // HEVC: NALUs of the picture being collected (length-prefixed), written as one sample once it is complete,
+        // so a picture made of several slices becomes one sample instead of one sample per slice.
+        unsigned char* au_buf;
+        int            au_bytes, au_cap, au_has_vcl, au_is_intra;
+        unsigned       au_duration;
     } mp4_h26x_writer_t;
 
     int  mp4_h26x_write_init(mp4_h26x_writer_t* h, MP4E_mux_t* mux, int width, int height, int is_hevc);
     void mp4_h26x_write_close(mp4_h26x_writer_t* h);
-    int  mp4_h26x_write_nal(mp4_h26x_writer_t* h, const unsigned char* nal, int length, unsigned timeStamp90kHz_next);
+    // Write out the picture still being collected (HEVC). Call before MP4E_close().
+    int mp4_h26x_write_flush(mp4_h26x_writer_t* h);
+    int mp4_h26x_write_nal(mp4_h26x_writer_t* h, const unsigned char* nal, int length, unsigned timeStamp90kHz_next);
 
     /************************************************************************/
     /*          API                                                         */
@@ -2328,11 +2335,17 @@ int mp4_h26x_write_init(mp4_h26x_writer_t* h, MP4E_mux_t* mux, int width, int he
     h->mux_track_id           = MP4E_add_track(mux, &tr);
     h->mux                    = mux;
 
-    h->is_hevc  = is_hevc;
-    h->need_vps = is_hevc;
-    h->need_sps = 1;
-    h->need_pps = 1;
-    h->need_idr = 1;
+    h->is_hevc     = is_hevc;
+    h->need_vps    = is_hevc;
+    h->need_sps    = 1;
+    h->need_pps    = 1;
+    h->need_idr    = 1;
+    h->au_buf      = NULL;
+    h->au_bytes    = 0;
+    h->au_cap      = 0;
+    h->au_has_vcl  = 0;
+    h->au_is_intra = 0;
+    h->au_duration = 0;
 #if MINIMP4_TRANSCODE_SPS_ID
     memset(&h->sps_patcher, 0, sizeof(h264_sps_id_patcher_t));
 #endif
@@ -2353,7 +2366,55 @@ void mp4_h26x_write_close(mp4_h26x_writer_t* h)
         if (p->pps_cache[i]) free(p->pps_cache[i]);
     }
 #endif
+    if (h->au_buf) free(h->au_buf);
     memset(h, 0, sizeof(*h));
+}
+
+static int mp4_h265_au_flush(mp4_h26x_writer_t* h)
+{
+    int err = MP4E_STATUS_OK;
+    if (h->au_bytes && h->au_has_vcl)
+    {
+        err = MP4E_put_sample(
+            h->mux,
+            h->mux_track_id,
+            h->au_buf,
+            h->au_bytes,
+            h->au_duration,
+            h->au_is_intra ? MP4E_SAMPLE_RANDOM_ACCESS : MP4E_SAMPLE_DEFAULT);
+    }
+    // a picture without any slice (e.g. only SEI) is dropped
+    h->au_bytes    = 0;
+    h->au_has_vcl  = 0;
+    h->au_is_intra = 0;
+    return err;
+}
+
+static int mp4_h265_au_append(mp4_h26x_writer_t* h, const unsigned char* nal, int sizeof_nal)
+{
+    const int need = h->au_bytes + 4 + sizeof_nal;
+    if (need > h->au_cap)
+    {
+        const int      cap = need * 2;
+        unsigned char* p   = (unsigned char*) realloc(h->au_buf, cap);
+        if (!p) return MP4E_STATUS_NO_MEMORY;
+        h->au_buf = p;
+        h->au_cap = cap;
+    }
+    unsigned char* tmp = h->au_buf + h->au_bytes;
+    tmp[0]             = (unsigned char) (sizeof_nal >> 24);
+    tmp[1]             = (unsigned char) (sizeof_nal >> 16);
+    tmp[2]             = (unsigned char) (sizeof_nal >> 8);
+    tmp[3]             = (unsigned char) (sizeof_nal);
+    memcpy(tmp + 4, nal, sizeof_nal);
+    h->au_bytes = need;
+    return MP4E_STATUS_OK;
+}
+
+int mp4_h26x_write_flush(mp4_h26x_writer_t* h)
+{
+    if (!h->is_hevc) return MP4E_STATUS_OK;
+    return mp4_h265_au_flush(h);
 }
 
 static int mp4_h265_write_nal(
@@ -2361,6 +2422,7 @@ static int mp4_h265_write_nal(
 {
     int payload_type = (nal[0] >> 1) & 0x3f;
     int is_intra     = payload_type >= HEVC_NAL_BLA_W_LP && payload_type <= HEVC_NAL_CRA_NUT;
+    int is_vcl       = payload_type < 32;
     int err          = MP4E_STATUS_OK;
     // printf("payload_type=%d, intra=%d\n", payload_type, is_intra);
 
@@ -2368,34 +2430,48 @@ static int mp4_h265_write_nal(
     switch (payload_type)
     {
         case HEVC_NAL_VPS:
+            err = mp4_h265_au_flush(h);
             MP4E_set_vps(h->mux, h->mux_track_id, nal, sizeof_nal);
             h->need_vps = 0;
             break;
         case HEVC_NAL_SPS:
+            err = mp4_h265_au_flush(h);
             MP4E_set_sps(h->mux, h->mux_track_id, nal, sizeof_nal);
             h->need_sps = 0;
             break;
         case HEVC_NAL_PPS:
+            err = mp4_h265_au_flush(h);
             MP4E_set_pps(h->mux, h->mux_track_id, nal, sizeof_nal);
             h->need_pps = 0;
+            break;
+        case 35:  // access unit delimiter: previous picture is complete, nothing else to do
+            err = mp4_h265_au_flush(h);
             break;
         default:
             if (h->need_vps || h->need_sps || h->need_pps || h->need_idr)
             {
                 return MP4E_STATUS_BAD_ARGUMENTS;
             }
+            if (is_vcl)
             {
-                unsigned char* tmp = (unsigned char*) malloc(4 + sizeof_nal);
-                if (!tmp) return MP4E_STATUS_NO_MEMORY;
-                int sample_kind = MP4E_SAMPLE_DEFAULT;
-                tmp[0]          = (unsigned char) (sizeof_nal >> 24);
-                tmp[1]          = (unsigned char) (sizeof_nal >> 16);
-                tmp[2]          = (unsigned char) (sizeof_nal >> 8);
-                tmp[3]          = (unsigned char) (sizeof_nal);
-                memcpy(tmp + 4, nal, sizeof_nal);
-                if (is_intra) sample_kind = MP4E_SAMPLE_RANDOM_ACCESS;
-                err = MP4E_put_sample(h->mux, h->mux_track_id, tmp, 4 + sizeof_nal, timeStamp90kHz_next, sample_kind);
-                free(tmp);
+                // first_slice_segment_in_pic_flag: first bit after the 2-byte NAL header
+                const int first_slice = sizeof_nal > 2 && (nal[2] & 0x80);
+                if (first_slice && h->au_has_vcl) err = mp4_h265_au_flush(h);
+                if (!err) err = mp4_h265_au_append(h, nal, sizeof_nal);
+                h->au_has_vcl = 1;
+                h->au_is_intra |= is_intra;
+                h->au_duration = timeStamp90kHz_next;
+            }
+            else if (payload_type == 40)
+            {
+                // suffix SEI trails the picture it belongs to
+                err = mp4_h265_au_append(h, nal, sizeof_nal);
+            }
+            else
+            {
+                // prefix SEI and friends lead the next picture
+                if (h->au_has_vcl) err = mp4_h265_au_flush(h);
+                if (!err) err = mp4_h265_au_append(h, nal, sizeof_nal);
             }
             break;
     }
