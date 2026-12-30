@@ -138,7 +138,6 @@ camera AP (192.168.0.1, open, no DHCP) <--802.11 station--> adapter (static 192.
 
 - Log tag is `"pixelpilot"` across Java and most C++; devourer logs under `"devourer"`, the APFPV
   station under `"pixelpilot-sta"`.
-- Qodo reviews every PR; its repo-level guidelines live in `.pr_agent.toml` and mirror the rules above.
 - JNI symbols follow `Java_com_openipc_<module>_<Class>_<method>`. Release builds run R8:
   `app/proguard-rules.pro` keeps native-method classes and the mavlink types, and classes that
   native code reflects on (`WfbNGStats`, `DecodingInfo`, callback interfaces) are `@Keep`. Any new
